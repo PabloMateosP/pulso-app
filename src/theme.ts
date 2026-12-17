@@ -1,0 +1,18 @@
+export const colors = {
+  bg: '#0b0f17',
+  surface: '#131b29',
+  surfaceAlt: '#1b2538',
+  border: '#24324a',
+  text: '#f8fafc',
+  textMuted: '#94a3b8',
+  textDim: '#64748b',
+  primary: '#3b82f6',
+  primarySoft: 'rgba(59, 130, 246, 0.16)',
+  success: '#22c55e',
+  successSoft: 'rgba(34, 197, 94, 0.16)',
+  warning: '#f59e0b',
+  warningSoft: 'rgba(245, 158, 11, 0.16)',
+  danger: '#ef4444',
+  dangerSoft: 'rgba(239, 68, 68, 0.16)',
+  purple: '#a855f7',
+};
