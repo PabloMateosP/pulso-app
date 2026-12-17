@@ -1,21 +1,31 @@
 import * as SQLite from 'expo-sqlite';
 import {
+  EffortMode,
   Exercise,
+  ExerciseHistorySession,
+  ExerciseStats,
   FocusSession,
   MacroGoals,
   Meal,
   MealSlot,
   MealTemplate,
   PrevSet,
+  RestSoundId,
+  RestVibrationId,
   Routine,
   RoutineExercise,
   RoutineExerciseInput,
+  RoutineSet,
+  SaveWorkoutResult,
   SetType,
+  SupersetGroup,
   Task,
   TaskPriority,
+  WorkoutPrefs,
   WorkoutSessionSummary,
   WorkoutSetDetail,
 } from './types';
+import { calcE1RM } from './utils';
 
 const db = SQLite.openDatabaseSync('pulso.db');
 
@@ -43,6 +53,13 @@ const SEED_EXERCISES: Array<[string, string]> = [
   ['Crunch en polea', 'Core'],
 ];
 
+function ensureColumn(table: string, column: string, definition: string): void {
+  const cols = db.getAllSync<{ name: string }>(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === column)) {
+    db.execSync(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 export function initDb(): void {
   db.execSync('PRAGMA journal_mode = WAL;');
   db.execSync('PRAGMA foreign_keys = ON;');
@@ -68,14 +85,30 @@ export function initDb(): void {
       default_sets INTEGER NOT NULL DEFAULT 3,
       rest_seconds INTEGER NOT NULL DEFAULT 120,
       position INTEGER NOT NULL DEFAULT 0,
+      notes TEXT,
+      superset_group TEXT,
       FOREIGN KEY (routine_id) REFERENCES routines(id) ON DELETE CASCADE,
       FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS routine_sets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      routine_exercise_id INTEGER NOT NULL,
+      set_order INTEGER NOT NULL,
+      set_type TEXT NOT NULL DEFAULT 'N',
+      target_weight REAL,
+      target_reps TEXT,
+      target_effort REAL,
+      rest_seconds INTEGER NOT NULL DEFAULT 120,
+      notes TEXT,
+      FOREIGN KEY (routine_exercise_id) REFERENCES routine_exercises(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS workout_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       routine_id INTEGER,
       routine_name TEXT NOT NULL,
+      notes TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT NOT NULL,
       duration_sec INTEGER NOT NULL,
@@ -91,6 +124,21 @@ export function initDb(): void {
       weight_kg REAL NOT NULL,
       reps INTEGER NOT NULL,
       set_order INTEGER NOT NULL,
+      effort REAL,
+      effort_type TEXT,
+      notes TEXT,
+      superset_group TEXT,
+      target_reps TEXT,
+      rest_seconds INTEGER,
+      FOREIGN KEY (session_id) REFERENCES workout_sessions(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS workout_exercise_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL,
+      exercise_id INTEGER NOT NULL,
+      notes TEXT,
+      UNIQUE(session_id, exercise_id),
       FOREIGN KEY (session_id) REFERENCES workout_sessions(id) ON DELETE CASCADE
     );
 
@@ -140,6 +188,46 @@ export function initDb(): void {
     );
   `);
 
+  // Migraciones seguras para instalaciones previas (v0.1.0)
+  ensureColumn('routine_exercises', 'notes', 'TEXT');
+  ensureColumn('routine_exercises', 'superset_group', 'TEXT');
+  ensureColumn('workout_sessions', 'notes', 'TEXT');
+  ensureColumn('workout_sets', 'effort', 'REAL');
+  ensureColumn('workout_sets', 'effort_type', 'TEXT');
+  ensureColumn('workout_sets', 'notes', 'TEXT');
+  ensureColumn('workout_sets', 'superset_group', 'TEXT');
+  ensureColumn('workout_sets', 'target_reps', 'TEXT');
+  ensureColumn('workout_sets', 'rest_seconds', 'INTEGER');
+
+  // Backfill de routine_sets para rutinas creadas antes de esta actualización
+  const legacyExercises = db.getAllSync<{
+    id: number;
+    default_sets: number;
+    rest_seconds: number;
+  }>(
+    `SELECT re.id, re.default_sets, re.rest_seconds
+     FROM routine_exercises re
+     LEFT JOIN routine_sets rs ON rs.routine_exercise_id = re.id
+     WHERE rs.id IS NULL`
+  );
+  if (legacyExercises.length > 0) {
+    db.withTransactionSync(() => {
+      for (const re of legacyExercises) {
+        const count = Math.max(1, re.default_sets || 3);
+        const rest = Math.max(0, re.rest_seconds ?? 120);
+        for (let i = 0; i < count; i += 1) {
+          db.runSync(
+            `INSERT INTO routine_sets (routine_exercise_id, set_order, set_type, rest_seconds)
+             VALUES (?, ?, 'N', ?)`,
+            re.id,
+            i,
+            rest
+          );
+        }
+      }
+    });
+  }
+
   const count = db.getFirstSync<{ c: number }>('SELECT COUNT(*) AS c FROM exercises');
   if (!count || count.c === 0) {
     db.withTransactionSync(() => {
@@ -152,6 +240,42 @@ export function initDb(): void {
       }
     });
   }
+}
+
+// ---------- Preferencias de Entreno ----------
+
+export function getWorkoutPrefs(): WorkoutPrefs {
+  const rows = db.getAllSync<{ key: string; value: string }>(
+    `SELECT key, value FROM settings
+     WHERE key IN ('effort_mode','rest_sound','rest_vibration','rest_notifications')`
+  );
+  const map: Record<string, string> = {};
+  rows.forEach((r) => {
+    map[r.key] = r.value;
+  });
+  return {
+    effortMode: (map.effort_mode === 'RPE' ? 'RPE' : 'RIR') as EffortMode,
+    restSound: (['pitido', 'campana', 'pulso', 'sistema', 'silencio'].includes(map.rest_sound)
+      ? map.rest_sound
+      : 'campana') as RestSoundId,
+    restVibration: (['doble', 'corto', 'largo', 'apagada'].includes(map.rest_vibration)
+      ? map.rest_vibration
+      : 'doble') as RestVibrationId,
+    restNotifications: map.rest_notifications !== '0',
+  };
+}
+
+export function saveWorkoutPrefs(prefs: WorkoutPrefs): void {
+  db.withTransactionSync(() => {
+    db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', 'effort_mode', prefs.effortMode);
+    db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', 'rest_sound', prefs.restSound);
+    db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', 'rest_vibration', prefs.restVibration);
+    db.runSync(
+      'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
+      'rest_notifications',
+      prefs.restNotifications ? '1' : '0'
+    );
+  });
 }
 
 // ---------- Ejercicios ----------
@@ -179,24 +303,70 @@ export function addExercise(name: string, muscleGroup: string): Exercise {
   return { id: res.lastInsertRowId, name: cleanName, muscle_group: cleanGroup };
 }
 
-// ---------- Rutinas (sin límite) ----------
+export function updateExercise(id: number, name: string, muscleGroup: string): { ok: boolean; error?: string } {
+  const cleanName = name.trim();
+  const cleanGroup = muscleGroup.trim() || 'Otros';
+  if (!cleanName) return { ok: false, error: 'El nombre no puede estar vacío.' };
+  const clash = db.getFirstSync<{ id: number }>(
+    'SELECT id FROM exercises WHERE LOWER(name) = LOWER(?) AND id != ?',
+    cleanName,
+    id
+  );
+  if (clash) return { ok: false, error: 'Ya existe otro ejercicio con ese nombre.' };
+
+  db.withTransactionSync(() => {
+    db.runSync('UPDATE exercises SET name = ?, muscle_group = ? WHERE id = ?', cleanName, cleanGroup, id);
+    db.runSync('UPDATE workout_sets SET exercise_name = ? WHERE exercise_id = ?', cleanName, id);
+  });
+  return { ok: true };
+}
+
+export function getExerciseUsage(id: number): { routines: number; sessions: number } {
+  const r = db.getFirstSync<{ c: number }>(
+    'SELECT COUNT(DISTINCT routine_id) AS c FROM routine_exercises WHERE exercise_id = ?',
+    id
+  );
+  const s = db.getFirstSync<{ c: number }>(
+    'SELECT COUNT(DISTINCT session_id) AS c FROM workout_sets WHERE exercise_id = ?',
+    id
+  );
+  return { routines: r?.c ?? 0, sessions: s?.c ?? 0 };
+}
+
+export function deleteExercise(id: number): void {
+  db.runSync('DELETE FROM exercises WHERE id = ?', id);
+}
+
+// ---------- Rutinas con series individuales ----------
 
 export function getRoutines(): Routine[] {
   const rows = db.getAllSync<{ id: number; name: string; notes: string | null }>(
     'SELECT id, name, notes FROM routines ORDER BY id DESC'
   );
-  return rows.map((r) => ({
-    ...r,
-    exercises: db.getAllSync<RoutineExercise>(
+  return rows.map((r) => {
+    const exRows = db.getAllSync<Omit<RoutineExercise, 'sets'>>(
       `SELECT re.id, re.routine_id, re.exercise_id, e.name AS exercise_name,
-              e.muscle_group, re.default_sets, re.rest_seconds, re.position
+              e.muscle_group, re.default_sets, re.rest_seconds, re.position,
+              re.notes, re.superset_group
        FROM routine_exercises re
        JOIN exercises e ON e.id = re.exercise_id
        WHERE re.routine_id = ?
        ORDER BY re.position ASC`,
       r.id
-    ),
-  }));
+    );
+    const exercises: RoutineExercise[] = exRows.map((ex) => {
+      const sets = db.getAllSync<RoutineSet>(
+        `SELECT id, routine_exercise_id, set_order, set_type, target_weight,
+                target_reps, target_effort, rest_seconds, notes
+         FROM routine_sets
+         WHERE routine_exercise_id = ?
+         ORDER BY set_order ASC`,
+        ex.id
+      );
+      return { ...ex, sets };
+    });
+    return { ...r, exercises };
+  });
 }
 
 export function saveRoutine(
@@ -226,15 +396,36 @@ export function saveRoutine(
     }
 
     items.forEach((item, idx) => {
-      db.runSync(
-        `INSERT INTO routine_exercises (routine_id, exercise_id, default_sets, rest_seconds, position)
-         VALUES (?, ?, ?, ?, ?)`,
+      const firstRest = item.sets[0]?.rest_seconds ?? 120;
+      const reRes = db.runSync(
+        `INSERT INTO routine_exercises
+           (routine_id, exercise_id, default_sets, rest_seconds, position, notes, superset_group)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         targetId,
         item.exercise_id,
-        Math.max(1, item.default_sets),
-        Math.max(15, item.rest_seconds),
-        idx
+        Math.max(1, item.sets.length),
+        Math.max(0, firstRest),
+        idx,
+        item.notes?.trim() || null,
+        item.superset_group || null
       );
+      const reId = reRes.lastInsertRowId;
+
+      item.sets.forEach((s, sIdx) => {
+        db.runSync(
+          `INSERT INTO routine_sets
+             (routine_exercise_id, set_order, set_type, target_weight, target_reps, target_effort, rest_seconds, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          reId,
+          sIdx,
+          s.set_type,
+          s.target_weight,
+          s.target_reps?.trim() || null,
+          s.target_effort,
+          Math.max(0, Math.round(s.rest_seconds)),
+          s.notes?.trim() || null
+        );
+      });
     });
   });
   return targetId;
@@ -244,7 +435,7 @@ export function deleteRoutine(id: number): void {
   db.runSync('DELETE FROM routines WHERE id = ?', id);
 }
 
-// ---------- Entrenos e historial ----------
+// ---------- Entrenos, PRs e historial ----------
 
 export function getLastSetsForExercise(exerciseId: number): PrevSet[] {
   const latest = db.getFirstSync<{ session_id: number }>(
@@ -259,7 +450,7 @@ export function getLastSetsForExercise(exerciseId: number): PrevSet[] {
   if (!latest) return [];
 
   return db.getAllSync<PrevSet>(
-    `SELECT set_type, weight_kg, reps
+    `SELECT set_type, weight_kg, reps, effort, effort_type, notes
      FROM workout_sets
      WHERE session_id = ? AND exercise_id = ?
      ORDER BY set_order ASC`,
@@ -268,57 +459,85 @@ export function getLastSetsForExercise(exerciseId: number): PrevSet[] {
   );
 }
 
-export interface SaveWorkoutInput {
-  routineId: number | null;
-  routineName: string;
-  startedAt: string;
-  durationSec: number;
-  exercises: Array<{
-    exerciseId: number;
-    exerciseName: string;
-    sets: Array<{
-      setType: SetType;
-      weightKg: number;
-      reps: number;
-    }>;
+export interface SaveWorkoutExerciseInput {
+  exerciseId: number;
+  exerciseName: string;
+  exerciseNotes: string | null;
+  supersetGroup: SupersetGroup | null;
+  sets: Array<{
+    setType: SetType;
+    weightKg: number;
+    reps: number;
+    effort: number | null;
+    effortType: EffortMode | null;
+    notes: string | null;
+    targetReps: string | null;
+    restSeconds: number | null;
   }>;
 }
 
-export function saveWorkoutSession(input: SaveWorkoutInput): {
-  sessionId: number;
-  totalVolume: number;
-  prCount: number;
-} {
+export interface SaveWorkoutInput {
+  routineId: number | null;
+  routineName: string;
+  sessionNotes: string | null;
+  startedAt: string;
+  durationSec: number;
+  exercises: SaveWorkoutExerciseInput[];
+}
+
+export function saveWorkoutSession(input: SaveWorkoutInput): SaveWorkoutResult {
   let sessionId = 0;
   let totalVolume = 0;
-  let prCount = 0;
+  const weightPRs: string[] = [];
+  const e1rmPRs: string[] = [];
+  const volumePRs: string[] = [];
   const finishedAt = new Date().toISOString();
 
   db.withTransactionSync(() => {
     for (const ex of input.exercises) {
-      const prevMax = db.getFirstSync<{ m: number | null }>(
-        `SELECT MAX(weight_kg) AS m FROM workout_sets WHERE exercise_id = ? AND set_type != 'W'`,
+      const prevRows = db.getAllSync<{ weight_kg: number; reps: number }>(
+        `SELECT weight_kg, reps FROM workout_sets WHERE exercise_id = ? AND set_type != 'W'`,
         ex.exerciseId
       );
-      const bestBefore = prevMax?.m ?? 0;
-      let bestNow = 0;
 
+      let prevMaxW = 0;
+      let prevBestE1rm = 0;
+      let prevBestSetVol = 0;
+      for (const pr of prevRows) {
+        if (pr.weight_kg > prevMaxW) prevMaxW = pr.weight_kg;
+        const e = calcE1RM(pr.weight_kg, pr.reps);
+        if (e > prevBestE1rm) prevBestE1rm = e;
+        const v = pr.weight_kg * pr.reps;
+        if (v > prevBestSetVol) prevBestSetVol = v;
+      }
+
+      let nowMaxW = 0;
+      let nowBestE1rm = 0;
+      let nowBestSetVol = 0;
       for (const s of ex.sets) {
         if (s.setType !== 'W') {
-          totalVolume += s.weightKg * s.reps;
-          if (s.weightKg > bestNow && s.reps > 0) bestNow = s.weightKg;
+          const v = s.weightKg * s.reps;
+          totalVolume += v;
+          if (s.reps > 0 && s.weightKg > nowMaxW) nowMaxW = s.weightKg;
+          const e = calcE1RM(s.weightKg, s.reps);
+          if (e > nowBestE1rm) nowBestE1rm = e;
+          if (v > nowBestSetVol) nowBestSetVol = v;
         }
       }
-      if (bestBefore > 0 && bestNow > bestBefore) {
-        prCount += 1;
+
+      if (prevRows.length > 0) {
+        if (nowMaxW > prevMaxW + 0.01) weightPRs.push(ex.exerciseName);
+        if (nowBestE1rm > prevBestE1rm + 0.05) e1rmPRs.push(ex.exerciseName);
+        if (nowBestSetVol > prevBestSetVol + 0.5) volumePRs.push(ex.exerciseName);
       }
     }
 
     const res = db.runSync(
-      `INSERT INTO workout_sessions (routine_id, routine_name, started_at, finished_at, duration_sec, total_volume)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO workout_sessions (routine_id, routine_name, notes, started_at, finished_at, duration_sec, total_volume)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       input.routineId,
       input.routineName.trim() || 'Entreno libre',
+      input.sessionNotes?.trim() || null,
       input.startedAt,
       finishedAt,
       Math.max(1, Math.round(input.durationSec)),
@@ -328,29 +547,114 @@ export function saveWorkoutSession(input: SaveWorkoutInput): {
 
     let order = 0;
     for (const ex of input.exercises) {
+      if (ex.exerciseNotes?.trim()) {
+        db.runSync(
+          `INSERT OR REPLACE INTO workout_exercise_notes (session_id, exercise_id, notes)
+           VALUES (?, ?, ?)`,
+          sessionId,
+          ex.exerciseId,
+          ex.exerciseNotes.trim()
+        );
+      }
       for (const s of ex.sets) {
         order += 1;
         db.runSync(
-          `INSERT INTO workout_sets (session_id, exercise_id, exercise_name, set_type, weight_kg, reps, set_order)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO workout_sets
+             (session_id, exercise_id, exercise_name, set_type, weight_kg, reps, set_order,
+              effort, effort_type, notes, superset_group, target_reps, rest_seconds)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           sessionId,
           ex.exerciseId,
           ex.exerciseName,
           s.setType,
           s.weightKg,
           s.reps,
-          order
+          order,
+          s.effort,
+          s.effort !== null ? s.effortType : null,
+          s.notes?.trim() || null,
+          ex.supersetGroup || null,
+          s.targetReps || null,
+          s.restSeconds
         );
       }
     }
   });
 
-  return { sessionId, totalVolume: Math.round(totalVolume), prCount };
+  return {
+    sessionId,
+    totalVolume: Math.round(totalVolume),
+    weightPRs,
+    e1rmPRs,
+    volumePRs,
+  };
 }
 
-export function getWorkoutHistory(limit = 30): WorkoutSessionSummary[] {
+export function updateWorkoutSession(
+  sessionId: number,
+  routineName: string,
+  sessionNotes: string | null,
+  exercises: SaveWorkoutExerciseInput[]
+): number {
+  let totalVolume = 0;
+  db.withTransactionSync(() => {
+    for (const ex of exercises) {
+      for (const s of ex.sets) {
+        if (s.setType !== 'W') totalVolume += s.weightKg * s.reps;
+      }
+    }
+
+    db.runSync(
+      `UPDATE workout_sessions SET routine_name = ?, notes = ?, total_volume = ? WHERE id = ?`,
+      routineName.trim() || 'Entreno libre',
+      sessionNotes?.trim() || null,
+      Math.round(totalVolume),
+      sessionId
+    );
+    db.runSync('DELETE FROM workout_sets WHERE session_id = ?', sessionId);
+    db.runSync('DELETE FROM workout_exercise_notes WHERE session_id = ?', sessionId);
+
+    let order = 0;
+    for (const ex of exercises) {
+      if (ex.exerciseNotes?.trim()) {
+        db.runSync(
+          `INSERT OR REPLACE INTO workout_exercise_notes (session_id, exercise_id, notes)
+           VALUES (?, ?, ?)`,
+          sessionId,
+          ex.exerciseId,
+          ex.exerciseNotes.trim()
+        );
+      }
+      for (const s of ex.sets) {
+        order += 1;
+        db.runSync(
+          `INSERT INTO workout_sets
+             (session_id, exercise_id, exercise_name, set_type, weight_kg, reps, set_order,
+              effort, effort_type, notes, superset_group, target_reps, rest_seconds)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          sessionId,
+          ex.exerciseId,
+          ex.exerciseName,
+          s.setType,
+          s.weightKg,
+          s.reps,
+          order,
+          s.effort,
+          s.effort !== null ? s.effortType : null,
+          s.notes?.trim() || null,
+          ex.supersetGroup || null,
+          s.targetReps || null,
+          s.restSeconds
+        );
+      }
+    }
+  });
+  return Math.round(totalVolume);
+}
+
+export function getWorkoutHistory(limit = 50): WorkoutSessionSummary[] {
   return db.getAllSync<WorkoutSessionSummary>(
-    `SELECT s.id, s.routine_name, s.started_at, s.finished_at, s.duration_sec, s.total_volume,
+    `SELECT s.id, s.routine_name, s.notes, s.started_at, s.finished_at, s.duration_sec, s.total_volume,
             COUNT(ws.id) AS set_count
      FROM workout_sessions s
      LEFT JOIN workout_sets ws ON ws.session_id = s.id
@@ -363,7 +667,8 @@ export function getWorkoutHistory(limit = 30): WorkoutSessionSummary[] {
 
 export function getWorkoutDetails(sessionId: number): WorkoutSetDetail[] {
   return db.getAllSync<WorkoutSetDetail>(
-    `SELECT id, exercise_name, set_type, weight_kg, reps, set_order
+    `SELECT id, exercise_id, exercise_name, set_type, weight_kg, reps, set_order,
+            effort, effort_type, notes, superset_group, target_reps, rest_seconds
      FROM workout_sets
      WHERE session_id = ?
      ORDER BY set_order ASC`,
@@ -371,8 +676,111 @@ export function getWorkoutDetails(sessionId: number): WorkoutSetDetail[] {
   );
 }
 
+export function getWorkoutExerciseNotes(sessionId: number): Record<number, string> {
+  const rows = db.getAllSync<{ exercise_id: number; notes: string | null }>(
+    'SELECT exercise_id, notes FROM workout_exercise_notes WHERE session_id = ?',
+    sessionId
+  );
+  const map: Record<number, string> = {};
+  for (const r of rows) {
+    if (r.notes) map[r.exercise_id] = r.notes;
+  }
+  return map;
+}
+
 export function deleteWorkoutSession(sessionId: number): void {
   db.runSync('DELETE FROM workout_sessions WHERE id = ?', sessionId);
+}
+
+export function getExerciseHistory(exerciseId: number): {
+  stats: ExerciseStats;
+  sessions: ExerciseHistorySession[];
+} {
+  const rows = db.getAllSync<
+    WorkoutSetDetail & {
+      session_id: number;
+      routine_name: string;
+      finished_at: string;
+      exercise_notes: string | null;
+    }
+  >(
+    `SELECT ws.id, ws.exercise_id, ws.exercise_name, ws.set_type, ws.weight_kg, ws.reps,
+            ws.set_order, ws.effort, ws.effort_type, ws.notes, ws.superset_group,
+            ws.target_reps, ws.rest_seconds,
+            s.id AS session_id, s.routine_name, s.finished_at,
+            wen.notes AS exercise_notes
+     FROM workout_sets ws
+     JOIN workout_sessions s ON s.id = ws.session_id
+     LEFT JOIN workout_exercise_notes wen
+       ON wen.session_id = ws.session_id AND wen.exercise_id = ws.exercise_id
+     WHERE ws.exercise_id = ?
+     ORDER BY s.finished_at DESC, ws.set_order ASC`,
+    exerciseId
+  );
+
+  const bySession = new Map<number, ExerciseHistorySession>();
+  let bestWeight = 0;
+  let bestE1rm = 0;
+  let bestSetVolume = 0;
+
+  for (const r of rows) {
+    let entry = bySession.get(r.session_id);
+    if (!entry) {
+      entry = {
+        session_id: r.session_id,
+        routine_name: r.routine_name,
+        finished_at: r.finished_at,
+        exercise_notes: r.exercise_notes,
+        max_weight: 0,
+        best_e1rm: 0,
+        total_volume: 0,
+        sets: [],
+      };
+      bySession.set(r.session_id, entry);
+    }
+    entry.sets.push({
+      id: r.id,
+      exercise_id: r.exercise_id,
+      exercise_name: r.exercise_name,
+      set_type: r.set_type,
+      weight_kg: r.weight_kg,
+      reps: r.reps,
+      set_order: r.set_order,
+      effort: r.effort,
+      effort_type: r.effort_type,
+      notes: r.notes,
+      superset_group: r.superset_group,
+      target_reps: r.target_reps,
+      rest_seconds: r.rest_seconds,
+    });
+
+    if (r.set_type !== 'W') {
+      const vol = r.weight_kg * r.reps;
+      const e1rm = calcE1RM(r.weight_kg, r.reps);
+      entry.total_volume += vol;
+      if (r.reps > 0 && r.weight_kg > entry.max_weight) entry.max_weight = r.weight_kg;
+      if (e1rm > entry.best_e1rm) entry.best_e1rm = e1rm;
+
+      if (r.reps > 0 && r.weight_kg > bestWeight) bestWeight = r.weight_kg;
+      if (e1rm > bestE1rm) bestE1rm = e1rm;
+      if (vol > bestSetVolume) bestSetVolume = vol;
+    }
+  }
+
+  const sessions = Array.from(bySession.values()).map((s) => ({
+    ...s,
+    total_volume: Math.round(s.total_volume),
+  }));
+
+  return {
+    stats: {
+      totalSessions: sessions.length,
+      bestWeight,
+      bestE1rm,
+      bestSetVolume: Math.round(bestSetVolume),
+    },
+    sessions,
+  };
 }
 
 // ---------- Comida y objetivos ----------

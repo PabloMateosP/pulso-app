@@ -28,6 +28,11 @@ export function formatShortDate(dateKey: string): string {
   return `${DAYS_SHORT[dt.getDay()]} ${dt.getDate()} ${MONTHS_SHORT[dt.getMonth()]}`;
 }
 
+export function formatDayMonth(iso: string): string {
+  const dt = new Date(iso);
+  return `${dt.getDate()} ${MONTHS_SHORT[dt.getMonth()]}`;
+}
+
 export function getDayLabel(dateKey: string): { short: string; num: number } {
   const dt = dateFromKey(dateKey);
   return { short: DAYS_SHORT[dt.getDay()], num: dt.getDate() };
@@ -49,14 +54,38 @@ export function parseDecimal(raw: string): number {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+export function parseOptionalDecimal(raw: string): number | null {
+  const clean = raw.replace(',', '.').trim();
+  if (!clean) return null;
+  const n = parseFloat(clean);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 export function parseIntSafe(raw: string): number {
   const n = parseInt(raw.trim(), 10);
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+export function parseFirstInt(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const match = raw.match(/\d+/);
+  return match ? match[0] : '';
+}
+
 export function formatSetPreview(weight: number, reps: number): string {
   const w = Number.isInteger(weight) ? String(weight) : weight.toFixed(1);
   return `${w} × ${reps}`;
+}
+
+/** Fórmula de Epley para estimación de 1RM (devuelve 0 si no hay datos válidos). */
+export function calcE1RM(weightKg: number, reps: number): number {
+  if (weightKg <= 0 || reps <= 0) return 0;
+  if (reps === 1) return Math.round(weightKg * 10) / 10;
+  return Math.round(weightKg * (1 + reps / 30) * 10) / 10;
+}
+
+export function formatWeight(val: number): string {
+  return Number.isInteger(val) ? String(val) : val.toFixed(1);
 }
 
 let seq = 0;
